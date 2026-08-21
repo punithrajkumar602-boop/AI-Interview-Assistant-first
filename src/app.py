@@ -1,109 +1,107 @@
 """
-Streamlit dashboard: upload a PDF, run evaluation questions against it,
-and see faithfulness/relevancy scores, guardrail flags, cost, and latency
-for every query — plus historical trends across runs.
+Streamlit frontend for the AI Interview Assistant.
+Conducts a mock technical interview: generates questions, scores answers,
+adapts difficulty in real time, and stores the full session in SQLite.
 """
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import json
-import time
 import streamlit as st
-import pandas as pd
 
-from src.rag_pipeline import RAGPipeline
-from src.evaluator import evaluate_single
-from src.guardrails import run_guardrails
-from src.cost_tracker import log_query, fetch_all_logs, init_db
-from src.config import EVAL_DATASET_PATH
+from src.agent_graph import generate_question_node, evaluate_answer_node, new_state, summarize_session
+from src.memory_store import create_session, log_turn, finish_session, get_all_sessions, get_session_turns
+from src.config import QUESTIONS_PER_SESSION
 
-st.set_page_config(page_title="RAG Evaluation & Guardrails Pipeline", layout="wide")
-init_db()
+st.set_page_config(page_title="AI Interview Assistant", layout="centered")
+st.title("🎤 AI Interview Assistant")
+st.caption("An adaptive mock interview agent: gets harder when you do well, "
+           "easier when you don't, and tracks every session in SQLite.")
 
-st.title("🔍 RAG Evaluation & Guardrails Pipeline")
-st.caption("Upload a PDF, run your eval question set against it, and get faithfulness, "
-           "relevancy, guardrail, cost, and latency scores for every answer.")
+# --- Session state initialization ---
+if "interview_state" not in st.session_state:
+    st.session_state.interview_state = None
+if "session_id" not in st.session_state:
+    st.session_state.session_id = None
+if "awaiting_answer" not in st.session_state:
+    st.session_state.awaiting_answer = False
 
-# --- Sidebar: PDF upload + question source ---
+# --- Sidebar: start new interview ---
 with st.sidebar:
-    st.header("Setup")
-    uploaded_pdf = st.file_uploader("Upload a PDF", type=["pdf"])
-    use_sample_questions = st.checkbox("Use sample eval_dataset.json questions", value=True)
-    custom_question = st.text_input("Or ask a single custom question")
-    run_button = st.button("Run Evaluation", type="primary")
+    st.header("New Interview")
+    role = st.selectbox("Select role", ["AI Engineer", "ML Engineer", "NLP Engineer", "Data Scientist"])
+    if st.button("Start Interview", type="primary"):
+        st.session_state.interview_state = new_state(role)
+        st.session_state.session_id = create_session(role)
+        st.session_state.awaiting_answer = False
+        st.rerun()
 
-if run_button:
-    if not uploaded_pdf:
-        st.error("Please upload a PDF first.")
-        st.stop()
+    st.divider()
+    st.subheader("Past Sessions")
+    sessions = get_all_sessions()
+    if sessions:
+        for s in sessions[:10]:
+            status = "✅ Finished" if s["finished_at"] else "🟡 In progress"
+            st.text(f"#{s['id']} — {s['role']} ({status})")
+    else:
+        st.caption("No past sessions yet.")
 
-    with open("temp_uploaded.pdf", "wb") as f:
-        f.write(uploaded_pdf.read())
+# --- Main interview flow ---
+state = st.session_state.interview_state
 
-    with st.spinner("Building RAG pipeline (chunking + embedding)..."):
-        pipeline = RAGPipeline("temp_uploaded.pdf")
+if state is None:
+    st.info("👈 Select a role and click **Start Interview** to begin.")
+    st.stop()
 
-    questions = []
-    if use_sample_questions:
-        with open(EVAL_DATASET_PATH) as f:
-            dataset = json.load(f)
-        questions = [(qa["question"], qa["ground_truth"]) for qa in dataset["qa_pairs"]]
-    if custom_question:
-        questions.append((custom_question, None))
+if state["finished"]:
+    st.success("Interview complete!")
+    summary = summarize_session(state)
+    st.text(summary)
+    if st.session_state.session_id:
+        finish_session(st.session_state.session_id, summary)
+    if st.button("Start a New Interview"):
+        st.session_state.interview_state = None
+        st.session_state.session_id = None
+        st.rerun()
+    st.stop()
 
-    if not questions:
-        st.warning("No questions to run. Check the sample dataset box or enter a custom question.")
-        st.stop()
+# Progress bar
+st.progress(state["question_count"] / QUESTIONS_PER_SESSION,
+            text=f"Question {state['question_count'] + 1} of {QUESTIONS_PER_SESSION} — "
+                 f"Difficulty: {state['difficulty'].upper()}")
 
-    results_table = []
-    progress = st.progress(0)
+# Show past turns in this session (chat-style history)
+for turn in state["turns"]:
+    with st.chat_message("assistant"):
+        st.write(f"**[{turn['difficulty'].upper()}]** {turn['question']}")
+    with st.chat_message("user"):
+        st.write(turn["answer"])
+    with st.chat_message("assistant"):
+        st.write(f"Score: **{turn['score']}/10** — {turn['feedback']}")
 
-    for i, (question, ground_truth) in enumerate(questions):
-        start = time.time()
-        rag_result = pipeline.query(question)
-        latency_ms = round((time.time() - start) * 1000, 2)
+# Generate next question if we don't have one pending
+if not state["current_question"]:
+    with st.spinner("Generating question..."):
+        state = generate_question_node(state)
+        st.session_state.interview_state = state
 
-        eval_result = evaluate_single(
-            question=question,
-            answer=rag_result["answer"],
-            contexts=rag_result["contexts"],
-            ground_truth=ground_truth,
-        )
-        guard_result = run_guardrails(rag_result["answer"])
+with st.chat_message("assistant"):
+    st.write(f"**[{state['difficulty'].upper()}]** {state['current_question']}")
 
-        # Rough token estimate (word count as proxy; swap for a real tokenizer if needed)
-        input_tokens = len(question.split()) + sum(len(c.split()) for c in rag_result["contexts"])
-        output_tokens = len(rag_result["answer"].split())
-        est_cost = log_query(question, latency_ms, input_tokens, output_tokens, eval_result)
+answer = st.chat_input("Type your answer here...")
 
-        results_table.append({
-            "Question": question,
-            "Answer": rag_result["answer"][:120] + ("..." if len(rag_result["answer"]) > 120 else ""),
-            "Faithfulness": eval_result["faithfulness"],
-            "Relevancy": eval_result["relevancy"],
-            "Scoring Method": eval_result["scoring_method"],
-            "Hallucination?": "⚠️ Yes" if eval_result["hallucination_flag"] else "✅ No",
-            "Guardrails Passed": "✅ Yes" if guard_result["passed"] else "⚠️ No",
-            "Latency (ms)": latency_ms,
-            "Est. Cost ($)": est_cost,
-        })
-        progress.progress((i + 1) / len(questions))
+if answer:
+    state["current_answer"] = answer
+    with st.spinner("Evaluating your answer..."):
+        state = evaluate_answer_node(state)
 
-    st.success(f"Evaluated {len(questions)} questions.")
-    df = pd.DataFrame(results_table)
-    st.dataframe(df, use_container_width=True)
+    last_turn = state["turns"][-1]
+    log_turn(
+        st.session_state.session_id,
+        last_turn["question"], last_turn["answer"],
+        last_turn["score"], last_turn["feedback"], last_turn["difficulty"],
+    )
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Avg Faithfulness", round(df["Faithfulness"].mean(), 2))
-    col2.metric("Avg Relevancy", round(df["Relevancy"].mean(), 2))
-    col3.metric("Avg Latency (ms)", round(df["Latency (ms)"].mean(), 1))
-    col4.metric("Total Est. Cost ($)", round(df["Est. Cost ($)"].sum(), 5))
-
-st.divider()
-st.subheader("📊 Historical Query Logs")
-logs = fetch_all_logs()
-if logs:
-    st.dataframe(pd.DataFrame(logs), use_container_width=True)
-else:
-    st.info("No historical logs yet. Run an evaluation above to populate this table.")
+    state["current_question"] = ""  # clear so next question generates
+    st.session_state.interview_state = state
+    st.rerun()
